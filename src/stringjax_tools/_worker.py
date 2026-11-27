@@ -101,11 +101,15 @@ def main(task_path, result_path, lifeline_fd):
         payload = pickle.dumps(("ok", value, records))
     except BaseException as e:  # report everything to the parent, including an interrupt here
         payload = pickle.dumps(("error", type(e).__name__, _describe(e), traceback.format_exc()))
-    with open(result_path + ".tmp", "wb") as f:
-        f.write(payload)
-    os.replace(result_path + ".tmp", result_path)
-    _flush()
-    os.killpg(0, signal.SIGKILL)  # this process and anything the target left running
+    try:
+        with open(result_path + ".tmp", "wb") as f:
+            f.write(payload)
+        os.replace(result_path + ".tmp", result_path)
+    except BaseException:  # the parent then reports the exit code; say why first
+        traceback.print_exc()
+    finally:
+        _flush()
+        os.killpg(0, signal.SIGKILL)  # this process and anything the target left running
 
 
 if __name__ == "__main__":

@@ -33,14 +33,38 @@ from typing import Any
 
 __all__ = ["git_state", "package_info", "provenance"]
 
+# The variables that select a repository or its parts: those of ``git rev-parse --local-env-vars``
+# that point elsewhere (the configuration variables are kept).
+_GIT_REPOSITORY_VARIABLES = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    }
+)
+
 
 def _git(path: Path, *args: str) -> subprocess.CompletedProcess:
+    # The repository is the one containing ``path``: drop the variables that point git at another
+    # repository (``git rev-parse --local-env-vars``); configuration variables (GIT_CONFIG_*, e.g.
+    # a container's safe.directory) stay. --literal-pathspecs: a path is a path, not a glob;
+    # --no-optional-locks: ``git status`` must not take the index lock of the repository.
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_REPOSITORY_VARIABLES}
     return subprocess.run(
-        # --no-optional-locks: ``git status`` must not take the index lock of the repository
-        ["git", "--no-optional-locks", "-C", str(path), *args],
+        ["git", "--no-optional-locks", "--literal-pathspecs", "-C", str(path), *args],
         capture_output=True,
         text=True,
         timeout=10,
+        env=env,
     )
 
 
@@ -217,7 +241,7 @@ def provenance(packages: Iterable[str] | str, **extra: Any) -> dict[str, Any]:
     names = [packages] if isinstance(packages, str) else list(packages)
     distributions = metadata.packages_distributions()  # once: it scans every installed package
     record: dict[str, Any] = {
-        "time": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "time": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
         "python": platform.python_version(),
         "platform": platform.platform(),
         "packages": {name: package_info(name, _distributions=distributions) for name in names},

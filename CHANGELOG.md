@@ -5,6 +5,35 @@ Notable changes to StringJAX Tools, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-10-29
+
+### Fixed
+- `run_in_subprocess`: processes started by the target outlived the call when the child exited
+  abnormally (a crash, out of memory, `os._exit`, a failed write of the result), since only the
+  child itself killed its process group. The parent now kills what is left in the group after the
+  child's exit. Where `os.waitid` exists (Linux; macOS from Python 3.13) it waits without reaping
+  the child (`WNOWAIT`), so the group id cannot be reused in between; otherwise (macOS with Python
+  3.12) it reaps first, which is safe while the group has members (POSIX does not reuse the id of
+  an existing process group). A child already reaped elsewhere (`SIGCHLD` ignored) is handled;
+  its exit code is then unknown and reported as 0.
+  The child's own kill is in a `finally`, after printing why a write of the result failed.
+- A fork of the parent while another thread held the module's lock left the forked process with
+  a held lock (its first `run_in_subprocess` call deadlocked), and a fork between the creation of
+  a lifeline pipe and its registration copied the pipe. The fork hooks now hold the lock across
+  the fork, and the forked process gets a new lock. The lock is reentrant, so a fork from the
+  thread that holds it does not deadlock.
+- A target using a `multiprocessing` Manager failed on macOS with Python 3.12 (`OSError: AF_UNIX
+  path too long`): the child's private `TMPDIR` plus the Manager's socket name exceeded the
+  104-byte limit (108 on Linux). The directory is now named `sjt-…`, and it is created under
+  `/tmp` when the default base is too long and the Python version does not shorten such paths
+  itself (`multiprocessing` does from about 3.13.6/3.13.7, not in 3.12 nor 3.13.0-3.13.5).
+- A classmethod inherited by a subclass ran on the base class (`Sub.method` was sent as
+  `"Base.method"`); it is now sent by the class it is bound to.
+- `git_state` honoured `GIT_DIR`, `GIT_WORK_TREE` and the other variables that point git at
+  another repository, so it could describe the wrong one, and treated `[`, `*` and `?` in a file
+  name as glob patterns. It now runs git without those variables (configuration variables such
+  as `GIT_CONFIG_*` are kept) and with `--literal-pathspecs`.
+
 ## [0.2.0] - 2026-10-28
 
 ### Added

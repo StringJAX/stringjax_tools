@@ -11,8 +11,8 @@ authors:
 repository-code: "https://github.com/StringJAX/stringjax_tools"
 url: "https://stringjax-tools.readthedocs.io"
 license: GPL-3.0-or-later
-version: 0.2.0
-date-released: "2026-10-28"
+version: 0.2.1
+date-released: "2026-10-29"
 keywords:
   - JAX
   - vmap

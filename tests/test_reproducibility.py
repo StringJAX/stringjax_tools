@@ -160,7 +160,44 @@ def test_version_is_the_same_in_every_place():
     import re
 
     root = Path(__file__).resolve().parents[1]
-    pyproject = re.search(r'^version\s*=\s*"([^"]+)"', (root / "pyproject.toml").read_text(), re.MULTILINE)
-    citation = re.search(r"^version:\s*(\S+)\s*$", (root / "CITATION.cff").read_text(), re.MULTILINE)
+    pyproject = re.search(
+        r'^version\s*=\s*"([^"]+)"', (root / "pyproject.toml").read_text(), re.MULTILINE
+    )
+    citation = re.search(
+        r"^version:\s*(\S+)\s*$", (root / "CITATION.cff").read_text(), re.MULTILINE
+    )
     assert pyproject and citation
     assert pyproject.group(1) == citation.group(1) == stringjax_tools.__version__
+
+
+@needs_git
+def test_git_state_ignores_git_environment_and_globs(repo_package, monkeypatch):
+    repo, commit = repo_package
+    monkeypatch.setenv("GIT_DIR", str(repo / "no-such-git-dir"))
+    assert git_state(repo)["commit"] == commit  # repository found from the path, not GIT_DIR
+    monkeypatch.delenv("GIT_DIR")
+    (repo / "ab.py").write_text("")
+    _git(repo, "add", "ab.py")
+    _git(repo, "commit", "-q", "-m", "ab")
+    glob_named = repo / "a[b].py"  # untracked; as a pathspec pattern it would match ab.py
+    glob_named.write_text("")
+    assert git_state(repo, glob_named) == {"commit": None, "dirty": None, "root": None}
+
+
+def test_editable_flag_from_direct_url(monkeypatch):
+    from stringjax_tools import reproducibility as r
+
+    class FakeDistribution:
+        def __init__(self, text):
+            self.text = text
+
+        def read_text(self, name):
+            return self.text if name == "direct_url.json" else None
+
+    for text, expected in (
+        ('{"url": "file:///x", "dir_info": {"editable": true}}', True),
+        ('{"url": "file:///x", "dir_info": {}}', False),
+        (None, None),
+    ):
+        monkeypatch.setattr(r.metadata, "distribution", lambda name, t=text: FakeDistribution(t))
+        assert r._editable("anything") is expected

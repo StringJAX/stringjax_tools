@@ -10,6 +10,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import warnings
 from pathlib import Path
 
 import pytest
@@ -80,6 +81,24 @@ HELPERS = textwrap.dedent(
     def hard_exit():
         os._exit(3)
 
+    def remove_own_tmpdir():
+        # the result cannot be written: the worker's directory is gone
+        import shutil
+        shutil.rmtree(os.environ["TMPDIR"])
+        return 1
+
+    def spawn_grandchild_then_die(pid_file, seconds):
+        _spawn(pid_file, seconds)
+        os._exit(3)  # an abnormal death: the worker never reaches its own group kill
+
+    def manager_roundtrip(x):
+        # a multiprocessing Manager listens on an AF_UNIX socket under TMPDIR (path length limit)
+        import multiprocessing as mp
+        with mp.get_context("spawn").Manager() as manager:
+            values = manager.list([x])
+            values.append(x + 1)
+            return list(values)
+
     def _square_into(queue, x):
         queue.put(x * x)
 
@@ -105,6 +124,9 @@ HELPERS = textwrap.dedent(
 
         def method(self):
             return self
+
+    class SubHolder(Holder):
+        pass
     """
 )
 
@@ -186,9 +208,12 @@ def test_child_process_failed_survives_pickling_and_copying():
     err = ChildProcessFailed(
         "boom", target="m:f", exc_type="ValueError", child_traceback="tb", returncode=None
     )
-    for clone in (pickle.loads(pickle.dumps(err)), copy.copy(err)):
-        assert type(clone) is ChildProcessFailed and str(clone) == "boom"
-        assert (clone.target, clone.exc_type, clone.child_traceback) == ("m:f", "ValueError", "tb")
+    exited = ChildProcessFailed("gone", target="m:g", returncode=3)
+    for original in (err, exited):
+        for clone in (pickle.loads(pickle.dumps(original)), copy.copy(original)):
+            assert type(clone) is ChildProcessFailed and str(clone) == str(original)
+            assert vars(clone) == vars(original)
+    assert pickle.loads(pickle.dumps(exited)).returncode == 3
 
 
 def test_unpicklable_result_and_missing_target(helpers):
@@ -236,8 +261,35 @@ def test_normal_return_leaves_no_grandchild(helpers, tmp_path, reaper):
 
 
 def test_multiprocessing_spawn_inside_the_target(helpers):
-    assert run_in_subprocess("sjt_helpers:spawn_grandchild_via_multiprocessing", (7,), timeout=120,
-                             extra_paths=helpers) == (0, 49)
+    assert run_in_subprocess(
+        "sjt_helpers:spawn_grandchild_via_multiprocessing", (7,), timeout=120, extra_paths=helpers
+    ) == (0, 49)
+
+
+def test_abnormal_worker_death_leaves_no_grandchild(helpers, tmp_path, reaper):
+    pid_file = tmp_path / "grandchild.pid"
+    with pytest.raises(ChildProcessFailed) as info:
+        run_in_subprocess(
+            "sjt_helpers:spawn_grandchild_then_die", (str(pid_file), 60), extra_paths=helpers
+        )
+    assert info.value.returncode == 3
+    grandchild = _read_pid(pid_file)
+    reaper.append(grandchild)
+    assert _wait_dead(grandchild, 5), "a process started by a worker that died outlived the call"
+
+
+def test_multiprocessing_manager_inside_the_target(helpers):
+    assert run_in_subprocess(
+        "sjt_helpers:manager_roundtrip", (4,), timeout=120, extra_paths=helpers
+    ) == [4, 5]
+
+
+def test_inherited_classmethod_runs_on_the_subclass(helpers, monkeypatch):
+    monkeypatch.syspath_prepend(str(helpers))
+    import sjt_helpers
+
+    assert _target_name(sjt_helpers.SubHolder.name) == "sjt_helpers:SubHolder.name"
+    assert run_in_subprocess(sjt_helpers.SubHolder.name, extra_paths=helpers) == "SubHolder"
 
 
 def test_fast_call_within_timeout(helpers):
@@ -373,13 +425,23 @@ def _parent_script(helpers: Path, pid_file: Path, *, fork_file: Path | None = No
 
 
 def _child_dirs(tmpdir: Path) -> list[Path]:
-    return sorted(tmpdir.glob("stringjax_tools_child_*"))
+    return sorted(tmpdir.glob("sjt-*"))
 
 
-def test_parent_killed_hard_leaves_no_child_and_no_files(helpers, tmp_path, reaper):
+@pytest.fixture()
+def short_tmpdir():
+    """A TMPDIR short enough that run_in_subprocess keeps its private directory under it."""
+    import shutil
+    import tempfile
+
+    path = Path(tempfile.mkdtemp(prefix="sjtt", dir="/tmp"))
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def test_parent_killed_hard_leaves_no_child_and_no_files(helpers, tmp_path, short_tmpdir, reaper):
     pid_file = tmp_path / "child.pid"
-    tmpdir = tmp_path / "tmpdir"
-    tmpdir.mkdir()
+    tmpdir = short_tmpdir
     parent = subprocess.Popen(
         [sys.executable, "-c", _parent_script(helpers, pid_file)],
         env={**os.environ, "TMPDIR": str(tmpdir)},
@@ -422,3 +484,155 @@ def test_keyboard_interrupt_in_parent_kills_child(helpers, tmp_path, reaper):
     parent.send_signal(signal.SIGINT)
     # 42: the interrupt propagated and the child was already gone; 43: it was still alive
     assert parent.wait(timeout=30) == 42
+
+
+def test_fork_while_another_thread_holds_the_lifeline_lock():
+    # a fork in one thread while another holds the module lock must not leave the child with a held
+    # lock (its first run_in_subprocess would deadlock)
+    import threading
+
+    from stringjax_tools import process
+
+    held = threading.Event()
+
+    def hold():
+        with process._lifelines_lock:
+            held.set()
+            time.sleep(0.5)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    assert held.wait(5), "the helper thread never took the lock"
+    with warnings.catch_warnings():
+        # fork with threads: Python (DeprecationWarning) and JAX (RuntimeWarning) warn; the child
+        # only takes the lock and exits
+        warnings.simplefilter("ignore", DeprecationWarning)
+        warnings.simplefilter("ignore", RuntimeWarning)
+        pid = os.fork()
+    if pid == 0:  # the child: is the lock usable, also from a new thread (it is reentrant)?
+        code = 2
+        try:
+            result = []
+            probe = threading.Thread(
+                target=lambda: result.append(process._lifelines_lock.acquire(timeout=2))
+            )
+            probe.start()
+            probe.join(5)
+            code = 0 if result == [True] else 1
+        finally:
+            os._exit(code)
+    thread.join()
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0, "the forked child inherited a held lock"
+
+
+def test_fork_from_another_thread_while_a_lifeline_is_created(monkeypatch):
+    # a fork from another thread between os.pipe() and the registration of the write end must wait
+    # (the lock is held across forks), so the forked process closes that end
+    import threading
+
+    from stringjax_tools import process
+
+    real_pipe = os.pipe
+    go, state = threading.Event(), {}
+
+    def slow_first_pipe():
+        r, w = real_pipe()
+        if "w" not in state:  # the lifeline (later pipes, e.g. Popen's, pass through)
+            state["w"] = w
+            go.set()
+            time.sleep(0.3)  # the window between creation and registration
+        return r, w
+
+    def fork_in_the_window():
+        state["went"] = go.wait(10)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            warnings.simplefilter("ignore", RuntimeWarning)
+            pid = os.fork()
+        if pid == 0:
+            code = 2
+            try:
+                os.fstat(state["w"])
+                code = 1  # still open: copied
+            except OSError:
+                code = 0  # closed in the forked process: not copied
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        state["code"] = os.waitstatus_to_exitcode(status)
+
+    monkeypatch.setattr(process.os, "pipe", slow_first_pipe)
+    thread = threading.Thread(target=fork_in_the_window)
+    thread.start()
+    assert run_in_subprocess("math:factorial", (5,), timeout=60) == 120
+    thread.join(30)
+    assert state.get("went") is True, "the lifeline pipe was never created through os.pipe"
+    assert state.get("code") == 0, "a fork in the window copied the lifeline's write end"
+
+
+def test_fork_from_the_thread_holding_the_lock():
+    # the lock is reentrant: a fork from the thread that holds it must not deadlock (run in a
+    # separate interpreter, so that a regression fails the test instead of hanging the suite)
+    src = Path(__file__).resolve().parents[1] / "src"
+    script = textwrap.dedent(
+        f"""
+        import os, sys, warnings
+        sys.path[:0] = [{str(src)!r}]
+        from stringjax_tools import process
+        warnings.simplefilter("ignore")
+        with process._lifelines_lock:
+            pid = os.fork()
+            if pid == 0:
+                os._exit(0)
+        _, status = os.waitpid(pid, 0)
+        sys.exit(os.waitstatus_to_exitcode(status))
+        """
+    )
+    try:
+        out = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=60
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("a fork from the thread holding the lock deadlocked")
+    assert out.returncode == 0, out.stderr
+
+
+def test_result_returned_when_sigchld_is_ignored():
+    # with SIGCHLD ignored the kernel reaps children itself; the result must still come back
+    src = Path(__file__).resolve().parents[1] / "src"
+    script = textwrap.dedent(
+        f"""
+        import signal, sys
+        signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        sys.path[:0] = [{str(src)!r}]
+        from stringjax_tools.process import run_in_subprocess
+        print(run_in_subprocess("math:factorial", (5,)),
+              run_in_subprocess("math:factorial", (6,), timeout=60))
+        """
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.split() == ["120", "720"]
+
+
+def test_child_tmp_base_redirects_only_where_needed():
+    from stringjax_tools import process
+
+    long_base = "/" + "x" * 80
+    assert process._child_tmp_base(long_base, shortens=True) is None  # Python does it itself
+    assert process._child_tmp_base("/tmp", shortens=False) is None  # short enough
+    assert process._child_tmp_base(long_base, shortens=False) in ("/tmp", "/var/tmp")
+    # the boundary: the longest socket path must stay below the limit (which counts the NUL)
+    longest = process._SOCKET_PATH_LIMIT - process._CHILD_DIR_NAME - process._SOCKET_SUFFIX - 1
+    assert process._child_tmp_base("/" + "y" * (longest - 1), shortens=False) is None
+    assert process._child_tmp_base("/" + "y" * longest, shortens=False) in ("/tmp", "/var/tmp")
+
+
+def test_failed_result_write_is_reported(helpers, capfd):
+    with pytest.raises(ChildProcessFailed) as info:
+        run_in_subprocess("sjt_helpers:remove_own_tmpdir", extra_paths=helpers)
+    assert info.value.returncode == -signal.SIGKILL  # the worker killed its group after the failure
+    assert "FileNotFoundError" in capfd.readouterr().err  # and printed why first

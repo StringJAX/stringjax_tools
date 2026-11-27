@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stringjax-tools"
-version = "0.2.0"
+version = "0.2.1"
 description = "Reusable JAX transform, vectorisation, cache and pytree helpers, and general-purpose infrastructure (child processes with enforced timeouts, provenance), for StringJAX packages."
 readme = "README.md"
 requires-python = ">=3.12"

@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import warnings
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
@@ -38,12 +39,25 @@ _WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_worker.py")
 
 # Write ends of the lifeline pipes of calls in progress. A process forked from the parent
 # (``os.fork`` without ``exec``, e.g. ``multiprocessing`` with the ``fork`` start method)
-# would otherwise hold a copy, and the child would not notice that the parent has died.
+# would otherwise hold a copy, and the child would not notice that the parent has died. The
+# fork hooks hold the lock across the fork, so that a pipe is never copied between its creation
+# and its registration, and the forked process gets a fresh, unheld lock. The lock is reentrant:
+# a fork from a thread that already holds it (a signal handler, a finaliser) must not deadlock.
 _open_lifelines: set[int] = set()
-_lifelines_lock = threading.Lock()
+_lifelines_lock = threading.RLock()
+
+
+def _lock_before_fork() -> None:
+    _lifelines_lock.acquire()
+
+
+def _unlock_after_fork_in_parent() -> None:
+    _lifelines_lock.release()
 
 
 def _close_lifelines_in_forked_child() -> None:
+    global _lifelines_lock
+    _lifelines_lock = threading.RLock()
     for fd in list(_open_lifelines):
         try:
             os.close(fd)
@@ -53,7 +67,11 @@ def _close_lifelines_in_forked_child() -> None:
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_close_lifelines_in_forked_child)
+    os.register_at_fork(
+        before=_lock_before_fork,
+        after_in_parent=_unlock_after_fork_in_parent,
+        after_in_child=_close_lifelines_in_forked_child,
+    )
 
 
 class ChildProcessFailed(RuntimeError):
@@ -100,8 +118,13 @@ def _target_name(target: str | Callable[..., Any]) -> str:
                 f"{target!r} is bound to an instance, which the child would not receive; pass "
                 "the instance as an argument to a module-level function"
             )
-        module_name = getattr(target, "__module__", None) or ""
-        function_name = getattr(target, "__qualname__", None) or ""
+        if inspect.ismethod(target):  # a classmethod: by the class it is bound to (a subclass too)
+            owner = target.__self__
+            module_name = owner.__module__
+            function_name = f"{owner.__qualname__}.{target.__func__.__name__}"
+        else:
+            module_name = getattr(target, "__module__", None) or ""
+            function_name = getattr(target, "__qualname__", None) or ""
         if not (module_name and function_name):
             raise ValueError(f"cannot locate {target!r} by module and name")
         if "<" in function_name:
@@ -117,6 +140,78 @@ def _target_name(target: str | Callable[..., Any]) -> str:
             "into an importable module"
         )
     return f"{module_name}:{function_name}"
+
+
+# The child's TMPDIR may hold AF_UNIX sockets: a ``multiprocessing`` Manager listens on
+# ``<TMPDIR>/pymp-XXXXXXXX/listener-XXXXXXXX`` (32 more characters), and a socket path is limited
+# to 104 bytes on macOS and 108 on Linux (including the terminating NUL). Recent Pythons (from
+# 3.13.6 or 3.13.7; not 3.13.0-3.13.5 nor 3.12) shorten too long a path themselves
+# (``multiprocessing.util._get_base_temp_dir``); without that feature the private directory is
+# created under /tmp when the default base would leave too little room.
+_SOCKET_PATH_LIMIT = 104 if sys.platform == "darwin" else 108
+_SOCKET_SUFFIX = len("/pymp-XXXXXXXX/listener-XXXXXXXX")
+_CHILD_DIR_NAME = len("/sjt-XXXXXXXX")
+
+
+def _multiprocessing_shortens_socket_paths() -> bool:
+    import multiprocessing.util
+
+    return hasattr(multiprocessing.util, "_get_base_temp_dir")
+
+
+def _child_tmp_base(base: str | None = None, shortens: bool | None = None) -> str | None:
+    """A base for the child's private TMPDIR: ``None`` (the default) unless that is too long."""
+    if shortens is None:
+        shortens = _multiprocessing_shortens_socket_paths()
+    if shortens:
+        return None
+    base = tempfile.gettempdir() if base is None else base
+    if len(base) + _CHILD_DIR_NAME + _SOCKET_SUFFIX < _SOCKET_PATH_LIMIT:
+        return None
+    for candidate in ("/tmp", "/var/tmp"):
+        if os.path.isdir(candidate) and os.access(candidate, os.W_OK | os.X_OK):
+            return candidate
+    return None
+
+
+def _wait_exited(proc: subprocess.Popen, timeout: float | None) -> bool:
+    """Wait until the child has exited; ``False`` if ``timeout`` expired.
+
+    Where ``os.waitid`` exists (Linux; macOS from Python 3.13) the child is not reaped: it stays a
+    zombie, so its process-group id cannot be reused before :func:`_kill_session` has killed what
+    it left running in the group. Elsewhere the child is reaped; its group id still cannot be
+    reused while the group has members (POSIX.1-2017, XBD 4.14), so the following group kill
+    reaches them. (If the group is already empty, as after a normal return, the id is free in
+    the moment between the reap and the kill; a reuse of it by a new group leader within that
+    moment would be signalled. This needs a pid wrap-around within microseconds. The same holds on
+    every platform when the child was reaped elsewhere, e.g. with SIGCHLD ignored.)
+    """
+    if not hasattr(os, "waitid"):
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+    if timeout is None:  # block until the child exits (an interrupt still raises)
+        try:
+            os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+        except ChildProcessError:  # already reaped elsewhere (e.g. SIGCHLD ignored)
+            pass
+        return True
+    deadline = time.monotonic() + timeout
+    delay = 0.0005
+    while True:
+        try:
+            if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None:
+                return True
+        except ChildProcessError:  # already reaped elsewhere (e.g. SIGCHLD ignored)
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        delay = min(delay, remaining)
+        time.sleep(delay)
+        delay = min(delay * 2, 0.05)
 
 
 def _kill_session(proc: subprocess.Popen) -> None:
@@ -173,10 +268,13 @@ def run_in_subprocess(
     temporary files, so they must be picklable. The child gets the parent's ``sys.path`` (with
     ``extra_paths`` in front, set before the arguments are unpickled), ``stdin`` from
     ``/dev/null``, the parent's ``stdout`` and ``stderr``, and a private temporary directory
-    (``TMPDIR``).
+    (``TMPDIR``; under ``/tmp`` or ``/var/tmp`` if the default base is too long for the sockets
+    a ``multiprocessing`` Manager creates there and the Python version does not shorten their
+    paths itself; where Python shortens them, it puts the Manager's directory outside this
+    private one, so a call killed at its timeout can leave that directory behind).
 
-    - When ``target`` returns or raises, the worker writes the outcome and then kills its process
-      group, so no process it started outlives the call.
+    - When the child exits, normally or not (a crash, ``os._exit``), what is left in its process
+      group is killed before the call returns, so no process it started outlives the call.
     - On ``timeout`` (seconds, counted from the start of the child) the whole group is killed and
       ``TimeoutError`` is raised; a result the child had finished writing by then is returned
       instead.
@@ -243,7 +341,7 @@ def run_in_subprocess(
         extra_paths = (extra_paths,)
     paths = [os.fspath(p) for p in extra_paths] + list(sys.path)
 
-    with tempfile.TemporaryDirectory(prefix="stringjax_tools_child_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="sjt-", dir=_child_tmp_base()) as tmp:
         task_path = os.path.join(tmp, "task.pkl")
         result_path = os.path.join(tmp, "result.pkl")
         with open(task_path, "wb") as f:
@@ -269,17 +367,16 @@ def run_in_subprocess(
             finally:
                 os.close(lifeline_read)
             try:
-                proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                _kill_session(proc)
-                if not os.path.exists(result_path):  # the result is written atomically
-                    raise TimeoutError(
-                        f"{name} exceeded {timeout} s; the child process and its workers were "
-                        "stopped"
-                    ) from None
+                exited = _wait_exited(proc, timeout)
             except BaseException:
                 _kill_session(proc)
                 raise
+            # also after a normal or abnormal exit: stop what the child left running in its group
+            _kill_session(proc)
+            if not exited and not os.path.exists(result_path):  # the result is written atomically
+                raise TimeoutError(
+                    f"{name} exceeded {timeout} s; the child process and its workers were stopped"
+                )
         finally:
             with _lifelines_lock:
                 _open_lifelines.discard(lifeline_write)

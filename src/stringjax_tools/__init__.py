@@ -42,7 +42,7 @@ from .pytrees import (
 from .reproducibility import git_state, package_info, provenance
 from .vmap import clear_vmap_caches, vmapping_func, vmapping_func_cached
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "ArgSpec",
